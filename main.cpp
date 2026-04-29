@@ -2,7 +2,8 @@
 #include <opencv2/core/core.hpp>        // OpenCV核心功能库
 #include <opencv2/highgui/highgui.hpp>  // OpenCV高级功能库（视频处理等）
 #include <pthread.h>                    // POSIX线程库（设置线程名）
-#include "mpp_decoder.h"                // MPP硬件解码库
+// ISP 直接输出 NV12，不再需要 MPP 解码器
+// #include "mpp_decoder.h"
 #include <chrono>                       // 时间相关操作
 #include <thread>                       // C++线程库
 #include <unistd.h>                     // 系统调用（如close、usleep）
@@ -118,12 +119,13 @@ void BGR_to_NV12_with_rga(uint8_t* bgr,uint8_t* nv12,int width,int height){
 struct FrameData
 {
     cv::Mat frame;               // OpenCV图像容器（BGR格式）
-    MppFrame mpp_frame = NULL;   // MPP硬件解码帧对象
     int index;                   // 帧索引（保证帧序）
-    int dmabuf_fd = -1;          // 【修改】记录当前帧所在的 DMABUF fd
-    // 编码/推流用：RGA转换后的NV12数据
+    int dmabuf_fd = -1;          // DMABUF fd（ISP输出的NV12数据）
+    // ISP输出的NV12数据拷贝（读线程中从DMABUF映射区拷贝，避免QBUF回收后失效）
     uint8_t* nv12_data = nullptr;
     int data_size = 0;           // NV12数据长度
+    int width = 0;               // 图像宽度
+    int height = 0;              // 图像高度
 };
 /**
  * @brief 应用状态结构体
@@ -156,31 +158,26 @@ std::atomic<bool> g_readFinish(false);
 std::atomic<bool> g_processFinish(false);
 
 /**
- * @brief 视频读取线程函数：从V4L2摄像头采集数据，MPP解码后入队
+ * @brief 视频读取线程函数：从V4L2摄像头（IMX415 ISP）采集NV12数据，RGA转BGR后入队
  * @param state 应用状态（DMABUF/V4L2缓冲区）
  * @param fd 摄像头设备文件描述符
- * @param g_SafeQueueRead 解码后帧队列（输出）
+ * @param g_SafeQueueRead 解码后帧队列（输出，传递给聚合线程）
  * @param img_index 帧索引（自增）
- * @param cap_mutex 互斥锁（未实际使用，预留）
+ * @param cap_mutex 互斥锁（预留）
  * @param finished 退出标志
  */
-void Thread_ReadVideo(app_state_t& state,int& fd,SafeQueue<FrameData>& g_SafeQueueWrite,int& img_index,mutex& cap_mutex, std::atomic<bool>& finished){
+void Thread_ReadVideo(app_state_t& state,int& fd,SafeQueue<FrameData>& g_SafeQueueRead,int& img_index,mutex& cap_mutex, std::atomic<bool>& finished){
     // 设置线程名（便于调试）
     pthread_setname_np(pthread_self(), "ReadVideo");
     int ret;
     dmabuf_error_t dmabuf_ret;
-    // 初始化MPP解码器（分辨率与V4L2配置一致：1280x720）
-    MppDecoder decoder;
-    if (decoder.init(1280, 720) != 0) {
-    printf("Failed to init MPP decoder\n");
-    }
 
     // 预分配BGR帧缓存（避免循环内频繁malloc）
     cv::Mat bgr_frame(720, 1280, CV_8UC3);
-    
+
    while(true)
    {
-    //定义一个 FrameData 类型的临时变量 frame_temp，用于暂存一帧视频的完整数据
+    // 定义一个 FrameData 类型的临时变量 frame_temp，用于暂存一帧视频的完整数据
     FrameData frame_temp;           // 临时帧数据
     v4l2_buffer_info_t buffer_info; // V4L2缓冲区信息
     struct pollfd poll_fds[1];      // poll监听结构体
@@ -195,16 +192,20 @@ void Thread_ReadVideo(app_state_t& state,int& fd,SafeQueue<FrameData>& g_SafeQue
     } else if (poll_ret == 0) {
         // 显式处理超时：打印超时提醒，可选择继续等待或退出
         printf("poll timeout: no frame received in 5 seconds\n");
-        // “超时后继续循环等待”，更符合实际采集场景
-        continue; 
+        continue;
     }
-    // 从V4L2出队缓冲区（获取摄像头数据）
+    // 从V4L2出队缓冲区（获取摄像头数据）—— 使用MPLANE多平面API
     struct v4l2_buffer buf;
-    memset(&buf,0,sizeof(buf));
-    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    buf.memory = V4L2_MEMORY_DMABUF;
+    struct v4l2_plane planes[1];   // NV12为单平面格式
+    memset(&buf, 0, sizeof(buf));
+    memset(&planes, 0, sizeof(planes));
 
-    ret = ioctl(fd,VIDIOC_DQBUF,&buf);
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    buf.memory = V4L2_MEMORY_DMABUF;
+    buf.m.planes = planes;          // 绑定planes数组
+    buf.length = 1;                 // plane数量
+
+    ret = ioctl(fd, VIDIOC_DQBUF, &buf);
      if(ret < 0)
     {
         perror("dequeue buf");
@@ -212,6 +213,7 @@ void Thread_ReadVideo(app_state_t& state,int& fd,SafeQueue<FrameData>& g_SafeQue
     }
     // 获取DMABUF缓冲区信息（FD、映射地址、大小）
     dmabuf_buffer_t *dmabuf_buffer = &state.dmabuf_buffer[buf.index];
+    buffer_info.index = buf.index;
     buffer_info.dmabuf_fd = my_dmabuf_get_fd(dmabuf_buffer);
     buffer_info.mapped_addr = my_dmabuf_get_mapped_addr(dmabuf_buffer);
     buffer_info.size = my_dmabuf_get_size(dmabuf_buffer);
@@ -220,40 +222,49 @@ void Thread_ReadVideo(app_state_t& state,int& fd,SafeQueue<FrameData>& g_SafeQue
     dmabuf_ret = my_dmabuf_sync_start(my_dmabuf_get_fd(dmabuf_buffer));
         if (dmabuf_ret != DMABUF_SUCCESS) {
             printf("Failed to sync start buffer %d\n", buf.index);
-        } 
-        else {
-    // 获取MJPEG数据指针和长度
-    void* mjpeg_data = buffer_info.mapped_addr;
-    size_t mjpeg_size = buf.bytesused;
-
-    // MPP解码MJPEG为NV12格式的硬件帧
-    MppFrame frame = decoder.decode_by_fd(buffer_info.dmabuf_fd, mjpeg_size);
-    //frame此时为NV12
-    if (frame) {
-        // 获取解码后帧分辨率（含步长对齐）
-        int width = mpp_frame_get_width(frame);
-        int height = mpp_frame_get_height(frame);
-        
-        // 确保 Mat 大小匹配
-        if (bgr_frame.cols != width || bgr_frame.rows != height) {
-            bgr_frame.create(height, width, CV_8UC3);
         }
-        // === 画图推流数据 (BGR 1280x720) ===
-        /// RGA转换：NV12（MPP帧）-> BGR888（OpenCV Mat）
-        NV12_to_BGR_with_rga_by_dma(frame, bgr_frame);
-        // 深度拷贝给 frame_temp.frame，因为 bgr_frame 在下一轮会被覆盖
-        frame_temp.frame = bgr_frame.clone(); 
-        //  必须在这里赋值并自增！确保进入队列的帧序号绝对连续
-        frame_temp.index = img_index++;
-        //  同时将 MPP 硬件解码帧直接甩给线程池，在线程池中实现格式转换
-        frame_temp.mpp_frame = frame; 
+        else {
+    // ★★★ ISP 已直接将数据解码为 NV12，无需 MPP 解码 ★★★
+    // 直接从 DMABUF fd 获取 NV12 数据
 
-        g_SafeQueueWrite.enqueue(frame_temp);
+    int width = 1280;
+    int height = 720;
+    int nv12_size = width * height * 3 / 2;
+
+    // === [分支1] RGA转换：NV12 (DMABUF fd) → BGR888 (OpenCV Mat，用于画框) ===
+    rga_buffer_handle_t src_handle = importbuffer_fd(buffer_info.dmabuf_fd, nv12_size);
+    rga_buffer_handle_t dst_handle = importbuffer_virtualaddr(bgr_frame.data, width * height * 3);
+
+    if (src_handle && dst_handle) {
+        rga_buffer_t src = wrapbuffer_handle(src_handle, width, height, RK_FORMAT_YCbCr_420_SP);
+        rga_buffer_t dst = wrapbuffer_handle(dst_handle, width, height, RK_FORMAT_BGR_888);
+
+        int rga_ret = imcvtcolor(src, dst, RK_FORMAT_YCbCr_420_SP, RK_FORMAT_BGR_888);
+        if (rga_ret == IM_STATUS_SUCCESS) {
+            // 深度拷贝给 frame_temp.frame，因为 bgr_frame 在下一轮会被覆盖
+            frame_temp.frame = bgr_frame.clone();
+            frame_temp.index = img_index++;
+            frame_temp.width = width;
+            frame_temp.height = height;
+
+            // ★★★ 拷贝NV12数据（DMABUF缓冲区QBUF后被回收，必须拷贝）★★★
+            frame_temp.nv12_data = (uint8_t*)malloc(nv12_size);
+            if (frame_temp.nv12_data) {
+                memcpy(frame_temp.nv12_data, buffer_info.mapped_addr, nv12_size);
+                frame_temp.data_size = nv12_size;
+            }
+
+            g_SafeQueueRead.enqueue(frame_temp);
+        } else {
+            printf("RGA NV12->BGR Convert Failed: %s\n", imStrError((IM_STATUS)rga_ret));
+        }
+
+        releasebuffer_handle(src_handle);
+        releasebuffer_handle(dst_handle);
     } else {
-        printf("MPP Decode failed, frame dropped\n");
+        printf("RGA importbuffer failed\n");
     }
 
-    
 }
 
     // 同步DMABUF（结束读取）
@@ -262,9 +273,17 @@ void Thread_ReadVideo(app_state_t& state,int& fd,SafeQueue<FrameData>& g_SafeQue
         printf("Failed to sync stop buffer %d\n", buf.index);
     }
 
-    // 将空缓冲区重新入队V4L2，继续采集
-    buf.length = state.buffer_infos[buf.index].size;
-    buf.m.fd = state.buffer_infos[buf.index].dmabuf_fd;
+    // 将空缓冲区重新入队V4L2，继续采集（使用MPLANE）
+    memset(&buf, 0, sizeof(buf));
+    memset(&planes, 0, sizeof(planes));
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    buf.memory = V4L2_MEMORY_DMABUF;
+    buf.m.planes = planes;
+    buf.length = 1;
+    buf.index = buffer_info.index;
+    buf.m.planes[0].m.fd = state.buffer_infos[buf.index].dmabuf_fd;
+    buf.m.planes[0].length = state.buffer_infos[buf.index].size;
+
     if (ioctl(fd, VIDIOC_QBUF, &buf) < 0) {
         perror("queue buf");
         finished = true;
@@ -272,8 +291,8 @@ void Thread_ReadVideo(app_state_t& state,int& fd,SafeQueue<FrameData>& g_SafeQue
     }
    }
 
-   // 退出前销毁解码器
-   decoder.deinit();
+   // 退出前清理（无MPP解码器需要销毁）
+   printf("ReadVideo thread exit\n");
 }
 
 
@@ -298,8 +317,10 @@ void aggregatorThreadFunc(ThreadPool &gthreadpool)
         {
             if(g_SafeQueueRead.dequeue(inputFD))
             {   
-               // 异步提交推理任务，保存future对象
-                auto future = gthreadpool.submit_task_async(inputFD.index, inputFD.frame,inputFD.mpp_frame);
+               // 异步提交推理任务，传递NV12数据（Worker中用于RGA→NPU输入）
+                auto future = gthreadpool.submit_task_async(inputFD.index, inputFD.frame,
+                                                             inputFD.nv12_data, inputFD.data_size,
+                                                             inputFD.width, inputFD.height);
                 // 将 (index -> future) 存到映射
                 tasks_inflight[inputFD.index] = std::move(future);
             }
@@ -451,8 +472,8 @@ int main(void) {
     int ret;
     dmabuf_error_t dmabuf_ret;
 
-    // 1. 打开摄像头设备（非阻塞模式，配合poll）
-    int fd = open("/dev/video0", O_RDWR | O_NONBLOCK);
+    // 1. 打开摄像头设备（ISP主通道，非阻塞模式）
+    int fd = open("/dev/video11", O_RDWR | O_NONBLOCK);
     if (fd == -1) {
         perror("open video device");
         return -1;
@@ -470,21 +491,22 @@ int main(void) {
     printf("Device %s video capture.\n", (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE) ? "supports" : "does not support");
     printf("Device %s video output.\n", (cap.capabilities & V4L2_CAP_VIDEO_OUTPUT) ? "supports" : "does not support");
 
-    // 3. 设置摄像头格式：MJPEG、1280x720
+    // 3. 设置摄像头格式：NV12、多平面（MPLANE）、1280x720
     struct v4l2_format fmt;
     memset(&fmt, 0, sizeof(fmt));
-    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    fmt.fmt.pix.width = width;
-    fmt.fmt.pix.height = height;
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
-    fmt.fmt.pix.field = V4L2_FIELD_NONE;
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    fmt.fmt.pix_mp.width = width;
+    fmt.fmt.pix_mp.height = height;
+    fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+    fmt.fmt.pix_mp.field = V4L2_FIELD_ANY;
 
     ret = ioctl(fd, VIDIOC_S_FMT, &fmt);
     if (ret == -1) {
         perror("set video format");
         return -1;
     }
-    struct v4l2_pix_format pix_fmt = fmt.fmt.pix;
+    // 从多平面格式中获取实际的缓冲区大小（含ISP对齐 stride）
+    int sizeimage = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
     
     // 4. 初始化DMABUF堆（用于摄像头数据传输）
     dmabuf_ret = my_dma_heap_init(&state.dmabuf_heap);
@@ -493,12 +515,12 @@ int main(void) {
         return -1;
     }
 
-    // 5. 向V4L2申请DMABUF缓冲区（数量=4）
+    // 5. 向V4L2申请DMABUF缓冲区（数量=4，MPLANE模式）
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
     int BUFFER_NUM = 4;
     req.count = BUFFER_NUM;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     req.memory = V4L2_MEMORY_DMABUF;
 
     ret = ioctl(fd, VIDIOC_REQBUFS, &req);
@@ -515,9 +537,9 @@ int main(void) {
         char buffer_name[32];
         snprintf(buffer_name, sizeof(buffer_name), "v4l2_buffer_%d", i);
 
-        // 分配DMABUF缓冲区
+        // 分配DMABUF缓冲区（使用MPLANE的 plane_fmt sizeimage）
         dmabuf_ret = my_dmabuf_buffer_alloc(&state.dmabuf_heap, &state.dmabuf_buffer[i],
-                                            pix_fmt.sizeimage, buffer_name);
+                                            sizeimage, buffer_name);
         if (dmabuf_ret != DMABUF_SUCCESS) {
             printf("Failed to allocate DMABUF %d\n", i);
             return -1;
@@ -538,16 +560,21 @@ int main(void) {
     }
     state.initialized = true;
 
-    // 7. 将DMABUF缓冲区入队V4L2，准备采集
+    // 7. 将DMABUF缓冲区入队V4L2，准备采集（MPLANE模式）
     for (int i = 0; i < state.num_buffers; i++) {
         struct v4l2_buffer buf;
+        struct v4l2_plane planes[1];
 
         memset(&buf, 0, sizeof(buf));
+        memset(&planes, 0, sizeof(planes));
+
         buf.index = state.buffer_infos[i].index;
         buf.memory = V4L2_MEMORY_DMABUF;
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.m.fd = state.buffer_infos[i].dmabuf_fd;
-        buf.length = state.buffer_infos[i].size;
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        buf.m.planes = planes;
+        buf.length = 1;
+        buf.m.planes[0].m.fd = state.buffer_infos[i].dmabuf_fd;
+        buf.m.planes[0].length = state.buffer_infos[i].size;
 
         if (ioctl(fd, VIDIOC_QBUF, &buf) < 0) {
             perror("queue buffer");
@@ -556,7 +583,7 @@ int main(void) {
     }
 
     // 8. 启动摄像头流采集
-    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     ret = ioctl(fd, VIDIOC_STREAMON, &type);
     if (ret < 0) {
         perror("stream on");

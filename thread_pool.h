@@ -1,6 +1,7 @@
 #ifndef __THREAD_POOL_H
 #define __THREAD_POOL_H
-#include "mpp_decoder.h"
+// IMX415 ISP 直接输出 NV12，无需 MPP 解码器
+// #include "mpp_decoder.h"
 #include "yolov5s.h"
 #include "dmabuf.h"
 
@@ -38,13 +39,16 @@ typedef struct ProcessResult {
 
 /**
  * @brief 任务结构体
- * @details 存储待处理的单帧任务数据，包含图像、硬件帧及结果回传的Promise
+ * @details 存储待处理的单帧任务数据，包含BGR图像、NV12裸数据及结果回传Promise
  */
 typedef struct Task {
     int index;                      // 任务索引（帧序号）
-    cv::Mat img;                    // 待处理的原始图像数据
-    MppFrame mpp_frame = NULL;      // 硬件解码帧（无需外部申请DMA内存）
-    std::promise<ProcessResult> promise; // 用于异步回传处理结果的Promise对象 promise篮子，回传结果
+    cv::Mat img;                    // 待处理的BGR图像数据（OpenCV画框用）
+    uint8_t* nv12_data = nullptr;   // ISP输出的NV12数据拷贝（Worker中RGA→NPU输入用）
+    int nv12_size = 0;              // NV12数据字节数
+    int width = 0;                  // 源图像宽度
+    int height = 0;                 // 源图像高度
+    std::promise<ProcessResult> promise; // 用于异步回传处理结果的Promise对象
 } Task;
 
 /**
@@ -70,11 +74,16 @@ public:
     /**
      * @brief 异步提交处理任务
      * @param index 任务索引（帧序号）
-     * @param img 待处理的原始图像
-     * @param mpp_frame 硬件解码帧
+     * @param img 待处理的BGR图像
+     * @param nv12_data ISP输出的NV12数据拷贝（Worker中RGA→NPU输入用）
+     * @param nv12_size NV12数据字节数
+     * @param width 源图像宽度
+     * @param height 源图像高度
      * @return std::future<ProcessResult> 可获取处理结果的Future对象
      */
-    std::future<ProcessResult> submit_task_async(int index, const cv::Mat& img, MppFrame mpp_frame);
+    std::future<ProcessResult> submit_task_async(int index, const cv::Mat& img,
+                                                  uint8_t* nv12_data, int nv12_size,
+                                                  int width, int height);
 
 private:
     // YOLO模型实例组（多线程各自持有独立实例避免竞争）

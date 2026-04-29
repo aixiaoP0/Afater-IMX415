@@ -74,16 +74,24 @@ int ThreadPool::init(const char *model_path,int num_threads)
 /**
  * @brief 异步提交处理任务到线程池
  * @param index 任务索引
- * @param img 待处理的OpenCV图像（CV::Mat）
- * @param mpp_frame MPP编码帧（硬件解码输出）
+ * @param img 待处理的BGR图像
+ * @param nv12_data ISP输出的NV12数据拷贝（用于RGA→NPU输入缩放）
+ * @param nv12_size NV12数据字节数
+ * @param width 源图像宽度
+ * @param height 源图像高度
  * @return std::future<ProcessResult> 任务结果的异步获取对象
  */
-std::future<ProcessResult> ThreadPool::submit_task_async(int index,const cv::Mat& img,MppFrame mpp_frame)
+std::future<ProcessResult> ThreadPool::submit_task_async(int index,const cv::Mat& img,
+                                                          uint8_t* nv12_data, int nv12_size,
+                                                          int width, int height)
 {
     Task t;
     t.img = img;
     t.index = index;
-    t.mpp_frame = mpp_frame;
+    t.nv12_data = nv12_data;
+    t.nv12_size = nv12_size;
+    t.width = width;
+    t.height = height;
     // 获取任务结果的future对象（与promise绑定）
     std::future<ProcessResult> res_future = t.promise.get_future();
     // 任务队列限流：超过10个任务时等待，避免队列溢出
@@ -155,19 +163,38 @@ void ThreadPool::worker(int id)
         ProcessResult res;
         try{
             printf("worker %d get task !\r\n",id);
-            // --- 全链路零拷贝推理（硬件加速核心逻辑）---
-            if (t.mpp_frame != NULL) {
+            // --- NPU 推理（NV12数据 → RGA缩放 → NPU输入）---
+            if (t.nv12_data != nullptr) {
                 // a. 拿到属于这个专属 worker 的 RKNN 内部内存 fd
                 int npu_fd = yolo->my_get_input_fd();
-                
-                // b. 让 RGA 硬件把画面缩放并直接写入这个 NPU fd！
-                MppFrame_to_ModelInput_by_dma_dst_fd(t.mpp_frame, npu_fd, 640, 640);
-                
+
+                // b. RGA：将NV12数据（CPU内存）缩放+转换为RGB888，直接写入NPU内存
+                rga_buffer_handle_t src_handle = importbuffer_virtualaddr(
+                    t.nv12_data, t.width * t.height * 3 / 2);
+                rga_buffer_handle_t dst_handle = importbuffer_fd(
+                    npu_fd, 640 * 640 * 3);
+
+                if (src_handle && dst_handle) {
+                    rga_buffer_t src = wrapbuffer_handle(
+                        src_handle, t.width, t.height, RK_FORMAT_YCbCr_420_SP);
+                    rga_buffer_t dst = wrapbuffer_handle(
+                        dst_handle, 640, 640, RK_FORMAT_RGB_888);
+
+                    int rga_ret = imresize(src, dst);
+                    if (rga_ret != IM_STATUS_SUCCESS) {
+                        printf("RGA NV12->NPU Resize failed: %s\n", imStrError((IM_STATUS)rga_ret));
+                    }
+
+                    releasebuffer_handle(src_handle);
+                    releasebuffer_handle(dst_handle);
+                }
+
                 // c. NPU 直接开跑
                 yolo->inference_zero_copy(1280, 720, &res.detection_results);
-                
-                // d. 【极其重要】硬件用完，在这里释放上游传来的 MPP 帧！
-                mpp_frame_deinit(&t.mpp_frame);
+
+                // d. 释放NV12数据拷贝（所有权转移：ReadVideo → Worker → 释放）
+                free(t.nv12_data);
+                t.nv12_data = nullptr;
             }
             // 绘制推理结果到原始图像
             yolo->draw_result(t.img,&res.detection_results);
@@ -194,7 +221,7 @@ void ThreadPool::worker(int id)
             res.error_msg = "Malloc failed in worker";
             // 释放内存，防止内存泄漏
             if(res.nv12_data) { free(res.nv12_data); res.nv12_data = nullptr; }
-            mpp_frame_deinit(&t.mpp_frame);
+            if(t.nv12_data) { free(t.nv12_data); t.nv12_data = nullptr; }
         }
         }
          catch(const std::exception& e)
@@ -203,7 +230,8 @@ void ThreadPool::worker(int id)
             res.error_msg = e.what();
             res.success = false;
             // 异常时也要释放 buffer
-             if(res.nv12_data) { free(res.nv12_data); res.nv12_data = nullptr; }
+            if(res.nv12_data) { free(res.nv12_data); res.nv12_data = nullptr; }
+            if(t.nv12_data) { free(t.nv12_data); t.nv12_data = nullptr; }
         }
         // 向调用方返回任务结果（触发future的get()返回）
         t.promise.set_value(res);
